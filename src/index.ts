@@ -7,8 +7,21 @@ class ConsoleNotifier implements INotifier {
   async notify(n: SwapNotification): Promise<void> {
     console.log(`\n[NOTIFICATION] Swap ${n.swapId} — ${n.outcome.toUpperCase()}`);
     console.log(`  Requested : block ${n.requested.blockNumber}, ${n.requested.amountIn} ${n.requested.tokenIn} → ${n.requested.tokenOut}`);
-    console.log(`  Locked    : block ${n.fundsLocked.blockNumber}`);
-    console.log(`  Settled   : block ${n.settled.blockNumber}, out=${n.settled.amountOut}`);
+
+    switch (n.outcome) {
+      case 'filled':
+      case 'expired':
+        console.log(`  Locked    : block ${n.fundsLocked.blockNumber}`);
+        console.log(`  Settled   : block ${n.settled.blockNumber}, out=${n.settled.amountOut}`);
+        break;
+      case 'lock_failed':
+        console.log(`  LockFailed: block ${n.lockFailed.blockNumber}, reason=${n.lockFailed.reason}`);
+        break;
+      case 'cancelled':
+        if (n.fundsLocked) console.log(`  Locked    : block ${n.fundsLocked.blockNumber}`);
+        console.log(`  Cancelled : block ${n.cancelled.blockNumber}, by=${n.cancelled.cancelledBy}, reason=${n.cancelled.reason}`);
+        break;
+    }
   }
 }
 

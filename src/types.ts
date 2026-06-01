@@ -44,19 +44,62 @@ export interface SwapSettledEvent {
   txHash: string;
 }
 
-export type SwapEvent = SwapRequestedEvent | FundsLockedEvent | SwapSettledEvent;
+export interface FundsLockFailedEvent {
+  type: 'FundsLockFailed';
+  swapId: string;
+  vault: string;
+  reason: string;
+  blockNumber: number;
+  txHash: string;
+}
+
+export interface SwapCancelledEvent {
+  type: 'SwapCancelled';
+  swapId: string;
+  cancelledBy: 'user' | 'protocol';
+  reason: string;
+  blockNumber: number;
+  txHash: string;
+}
+
+export type SwapEvent =
+  | SwapRequestedEvent
+  | FundsLockedEvent
+  | SwapSettledEvent
+  | FundsLockFailedEvent
+  | SwapCancelledEvent;
 
 // ── Notification ──────────────────────────────────────────────────────────────
 
-export type SwapOutcome = 'filled' | 'expired';
+export type SwapOutcome = 'filled' | 'expired' | 'lock_failed' | 'cancelled';
 
-export interface SwapNotification {
+interface SwapNotificationBase {
   swapId: string;
   outcome: SwapOutcome;
   requested: SwapRequestedEvent;
+}
+
+export interface SwapSettledNotification extends SwapNotificationBase {
+  outcome: 'filled' | 'expired';
   fundsLocked: FundsLockedEvent;
   settled: SwapSettledEvent;
 }
+
+export interface SwapLockFailedNotification extends SwapNotificationBase {
+  outcome: 'lock_failed';
+  lockFailed: FundsLockFailedEvent;
+}
+
+export interface SwapCancelledNotification extends SwapNotificationBase {
+  outcome: 'cancelled';
+  fundsLocked?: FundsLockedEvent;
+  cancelled: SwapCancelledEvent;
+}
+
+export type SwapNotification =
+  | SwapSettledNotification
+  | SwapLockFailedNotification
+  | SwapCancelledNotification;
 
 // ── Node interface ────────────────────────────────────────────────────────────
 

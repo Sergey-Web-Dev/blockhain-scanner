@@ -60,6 +60,22 @@ function settled(swapId: string, status: 'filled' | 'expired' = 'filled', over: 
   };
 }
 
+function lockFailed(swapId: string, reason = 'insufficient liquidity', over: Record<string, string> = {}): RawLog {
+  return {
+    address: VAULT,
+    event: 'FundsLockFailed',
+    args: { swapId, vault: '0xVault', reason, txHash: `0xfail_${swapId}`, ...over },
+  };
+}
+
+function cancelled(swapId: string, cancelledBy: 'user' | 'protocol' = 'user', over: Record<string, string> = {}): RawLog {
+  return {
+    address: VAULT,
+    event: 'SwapCancelled',
+    args: { swapId, cancelledBy, reason: 'changed mind', txHash: `0xcancel_${swapId}`, ...over },
+  };
+}
+
 function blk(number: number, logs: RawLog[], hash = `0xh${number}`, parentHash = `0xh${number - 1}`): Block {
   return { number, hash, parentHash, logs };
 }
@@ -114,10 +130,13 @@ describe('happy path & correlation', () => {
     await new VaultSwapScanner(node, notifier, 0).start();
 
     expect(notifier.notifications).toHaveLength(1);
-    expect(notifier.notifications[0]).toMatchObject({ swapId: 'swap-1', outcome: 'filled' });
-    expect(notifier.notifications[0].requested.blockNumber).toBe(1);
-    expect(notifier.notifications[0].fundsLocked.blockNumber).toBe(2);
-    expect(notifier.notifications[0].settled.blockNumber).toBe(3);
+    expect(notifier.notifications[0]).toMatchObject({
+      swapId: 'swap-1',
+      outcome: 'filled',
+      requested: { blockNumber: 1 },
+      fundsLocked: { blockNumber: 2 },
+      settled: { blockNumber: 3 },
+    });
   });
 
   test('propagates the "expired" outcome', async () => {
@@ -484,5 +503,152 @@ describe('orphans & partial swaps', () => {
 
     expect(notifier.notifications).toHaveLength(0);
     expect(logger.warns.some((w) => w.includes('cannot correlate'))).toBe(true);
+  });
+});
+
+// ── failure & cancellation ───────────────────────────────────────────
+
+describe('lock failure', () => {
+  test('emits a lock_failed notification when the vault cannot lock funds', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [lockFailed('swap-1', 'insufficient liquidity')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    const n = notifier.notifications[0];
+    expect(n).toMatchObject({ swapId: 'swap-1', outcome: 'lock_failed' });
+    if (n.outcome === 'lock_failed') {
+      expect(n.lockFailed.reason).toBe('insufficient liquidity');
+    }
+    expect(n).not.toHaveProperty('settled');
+  });
+
+  test('a settle arriving after a lock failure is ignored', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [lockFailed('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('lock_failed');
+  });
+});
+
+describe('cancellation', () => {
+  test('emits a cancelled notification when cancelled before funds are locked', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [cancelled('swap-1', 'user')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    const n = notifier.notifications[0];
+    expect(n).toMatchObject({ swapId: 'swap-1', outcome: 'cancelled' });
+    if (n.outcome === 'cancelled') {
+      expect(n.cancelled.cancelledBy).toBe('user');
+      expect(n.fundsLocked).toBeUndefined();
+    }
+  });
+
+  test('emits a cancelled notification carrying the lock when cancelled after locking', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [cancelled('swap-1', 'protocol')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    const n = notifier.notifications[0];
+    expect(n.outcome).toBe('cancelled');
+    if (n.outcome === 'cancelled') {
+      expect(n.cancelled.cancelledBy).toBe('protocol');
+      expect(n.fundsLocked).toMatchObject({ blockNumber: 2 });
+    }
+  });
+
+  test('a settle arriving after a cancellation is ignored', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [cancelled('swap-1', 'user')]),
+      blk(4, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('cancelled');
+  });
+});
+
+describe('terminal events: shared guarantees', () => {
+  test('a terminal event without a prior request cannot be correlated', async () => {
+    const notifier = new CapturingNotifier();
+    const logger = makeLogger();
+    const node = new SimulatedNode([blk(1, [cancelled('swap-1', 'user')])]);
+
+    await new VaultSwapScanner(node, notifier, 0, { logger }).start();
+
+    expect(notifier.notifications).toHaveLength(0);
+    expect(logger.warns.some((w) => w.includes('cannot correlate'))).toBe(true);
+  });
+
+  test('a restarted scanner does not re-emit a lock_failed notification', async () => {
+    const store = new InMemorySwapStateStore();
+    const node = new SimulatedNode([blk(1, [requested('swap-1')]), blk(2, [lockFailed('swap-1')])]);
+
+    const first = new CapturingNotifier();
+    await new VaultSwapScanner(node, first, 0, { store }).start();
+    expect(first.notifications).toHaveLength(1);
+
+    const second = new CapturingNotifier();
+    await new VaultSwapScanner(node, second, 0, { store }).start();
+    expect(second.notifications).toHaveLength(0);
+  });
+
+  test('a reorg that replaces a cancellation with a settlement yields the canonical outcome', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SwitchableNode(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xA2', '0xA1'),
+        blk(3, [cancelled('swap-1', 'user')], '0xA3', '0xA2'),
+      ],
+      3,
+    );
+    const scanner = new VaultSwapScanner(node, notifier, 0, { confirmations: 1 });
+
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(0);
+
+    node.setChain(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xB2', '0xA1'),
+        blk(3, [settled('swap-1', 'filled')], '0xB3', '0xB2'),
+        blk(4, [], '0xB4', '0xB3'),
+      ],
+      4,
+    );
+
+    await scanner.start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('filled');
   });
 });

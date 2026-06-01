@@ -1,13 +1,4 @@
-import {
-  FundsLockedEvent,
-  IBlockchainNode,
-  INotifier,
-  RawLog,
-  SwapEvent,
-  SwapNotification,
-  SwapRequestedEvent,
-  SwapSettledEvent,
-} from './types';
+import { IBlockchainNode, INotifier, RawLog, SwapEvent, SwapNotification } from './types';
 import { InMemorySwapStateStore, SwapState, SwapStateStore } from './stateStore';
 import { DEFAULT_RETRY_OPTIONS, RetryOptions, withRetry } from './retry';
 
@@ -60,6 +51,24 @@ function parseLog(log: RawLog, blockNumber: number): SwapEvent | null {
         swapId: String(log.args['swapId']),
         amountOut: String(log.args['amountOut']),
         status: log.args['status'] === 'expired' ? 'expired' : 'filled',
+        blockNumber,
+        txHash,
+      };
+    case 'FundsLockFailed':
+      return {
+        type: 'FundsLockFailed',
+        swapId: String(log.args['swapId']),
+        vault: String(log.args['vault']),
+        reason: String(log.args['reason'] ?? ''),
+        blockNumber,
+        txHash,
+      };
+    case 'SwapCancelled':
+      return {
+        type: 'SwapCancelled',
+        swapId: String(log.args['swapId']),
+        cancelledBy: log.args['cancelledBy'] === 'protocol' ? 'protocol' : 'user',
+        reason: String(log.args['reason'] ?? ''),
         blockNumber,
         txHash,
       };
@@ -174,8 +183,10 @@ export class VaultSwapScanner {
     if (event.type === 'SwapRequested') delete state.requested;
     else if (event.type === 'FundsLocked') delete state.fundsLocked;
     else if (event.type === 'SwapSettled') delete state.settled;
+    else if (event.type === 'FundsLockFailed') delete state.lockFailed;
+    else if (event.type === 'SwapCancelled') delete state.cancelled;
 
-    if (!state.requested && !state.fundsLocked && !state.settled) {
+    if (!state.requested && !state.fundsLocked && !state.settled && !state.lockFailed && !state.cancelled) {
       await this.store.deletePending(event.swapId);
     } else {
       await this.store.setPending(event.swapId, state);
@@ -225,6 +236,20 @@ export class VaultSwapScanner {
         }
         state.settled = event;
         break;
+      case 'FundsLockFailed':
+        if (state.lockFailed) {
+          this.logger.warn(`Scanner: duplicate FundsLockFailed for ${event.swapId}, ignoring`);
+          return;
+        }
+        state.lockFailed = event;
+        break;
+      case 'SwapCancelled':
+        if (state.cancelled) {
+          this.logger.warn(`Scanner: duplicate SwapCancelled for ${event.swapId}, ignoring`);
+          return;
+        }
+        state.cancelled = event;
+        break;
     }
 
     await this.store.setPending(event.swapId, state);
@@ -232,27 +257,28 @@ export class VaultSwapScanner {
   }
 
   private async completeSwapIfReady(swapId: string, state: SwapState): Promise<void> {
-    if (!state.settled) return;
+    const terminal = state.settled ?? state.lockFailed ?? state.cancelled;
+    if (!terminal) return;
 
-    if (!state.requested || !state.fundsLocked) {
+    if (!state.requested) {
       this.logger.warn(
-        `Scanner: swap ${swapId} settled but is missing ` +
-          `${!state.requested ? 'SwapRequested ' : ''}${!state.fundsLocked ? 'FundsLocked' : ''}`.trim() +
-          ' — cannot correlate, skipping notification',
+        `Scanner: swap ${swapId} reached ${terminal.type} but SwapRequested was never seen ` +
+          '— cannot correlate, skipping notification',
       );
       return;
     }
 
+    if (state.settled && !state.fundsLocked) {
+      this.logger.warn(
+        `Scanner: swap ${swapId} settled but FundsLocked was never seen — cannot correlate, skipping`,
+      );
+      return;
+    }
+
+    const notification = this.buildNotification(swapId, state);
+
     if (await this.store.hasNotified(swapId)) return;
     await this.store.markNotified(swapId);
-
-    const notification: SwapNotification = {
-      swapId,
-      outcome: state.settled.status,
-      requested: state.requested,
-      fundsLocked: state.fundsLocked,
-      settled: state.settled,
-    };
 
     try {
       await this.notifier.notify(notification);
@@ -262,6 +288,30 @@ export class VaultSwapScanner {
     }
 
     await this.store.deletePending(swapId);
+  }
+
+  private buildNotification(swapId: string, state: SwapState): SwapNotification {
+    const requested = state.requested!;
+
+    if (state.settled) {
+      return {
+        swapId,
+        outcome: state.settled.status,
+        requested,
+        fundsLocked: state.fundsLocked!,
+        settled: state.settled,
+      };
+    }
+    if (state.lockFailed) {
+      return { swapId, outcome: 'lock_failed', requested, lockFailed: state.lockFailed };
+    }
+    return {
+      swapId,
+      outcome: 'cancelled',
+      requested,
+      fundsLocked: state.fundsLocked,
+      cancelled: state.cancelled!,
+    };
   }
 
   private pruneWindow(): void {

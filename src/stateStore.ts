@@ -1,9 +1,17 @@
-import { FundsLockedEvent, SwapRequestedEvent, SwapSettledEvent } from './types';
+import {
+  FundsLockedEvent,
+  FundsLockFailedEvent,
+  SwapCancelledEvent,
+  SwapRequestedEvent,
+  SwapSettledEvent,
+} from './types';
 
 export interface SwapState {
   requested?: SwapRequestedEvent;
   fundsLocked?: FundsLockedEvent;
   settled?: SwapSettledEvent;
+  lockFailed?: FundsLockFailedEvent;
+  cancelled?: SwapCancelledEvent;
 }
 
 export interface SwapStateStore {

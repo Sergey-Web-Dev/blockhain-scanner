@@ -59,3 +59,41 @@ export const HAPPY_PATH_CHAIN: Block[] = [
     ],
   },
 ];
+
+/**
+ * A sample loan chain:
+ *   - loan-1 is repaid before its dueBlock (2003) -> outcome "repaid"
+ *   - loan-2 reaches its dueBlock (2002) with no repayment -> outcome "defaulted"
+ */
+export const LOAN_CHAIN: Block[] = [
+  {
+    number: 2000,
+    hash: '0xloan2000',
+    parentHash: '0xloan1999',
+    logs: [
+      {
+        address: '0xVaultSwap',
+        event: 'LoanRequested',
+        args: { txHash: '0xln_a', loanId: 'loan-1', borrower: '0xBob', amount: '1000', dueBlock: 2003 },
+      },
+      {
+        address: '0xVaultSwap',
+        event: 'LoanRequested',
+        args: { txHash: '0xln_b', loanId: 'loan-2', borrower: '0xCarol', amount: '500', dueBlock: 2002 },
+      },
+    ],
+  },
+  {
+    number: 2001,
+    hash: '0xloan2001',
+    parentHash: '0xloan2000',
+    logs: [
+      {
+        address: '0xVaultSwap',
+        event: 'LoanRepaid',
+        args: { txHash: '0xln_c', loanId: 'loan-1', borrower: '0xBob', amountRepaid: '1000' },
+      },
+    ],
+  },
+  { number: 2002, hash: '0xloan2002', parentHash: '0xloan2001', logs: [] },
+];

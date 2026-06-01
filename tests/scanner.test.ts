@@ -1,6 +1,7 @@
 import { VaultSwapScanner } from '../src/scanner';
 import { SimulatedNode } from '../src/node';
-import { Block, INotifier, SwapNotification } from '../src/types';
+import { InMemorySwapStateStore } from '../src/stateStore';
+import { Block, IBlockchainNode, INotifier, RawLog, SwapNotification } from '../src/types';
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
@@ -11,19 +12,477 @@ class CapturingNotifier implements INotifier {
   }
 }
 
-// ── Your tests go here ────────────────────────────────────────────────────────
+class ThrowingNotifier implements INotifier {
+  async notify(): Promise<void> {
+    throw new Error('delivery failed');
+  }
+}
 
-test('example - replace this with your own tests', async () => {
-  const notifier = new CapturingNotifier();
-  const node = new SimulatedNode([
-    // Build your chain here using Block objects.
-    // Each block has: number, hash, parentHash, logs[]
-    // Each log has: address, event, args
-    // Use '0xVaultSwap' as the contract address.
-  ]);
+function makeLogger() {
+  const logs: string[] = [];
+  const warns: string[] = [];
+  const errors: string[] = [];
+  return {
+    logs,
+    warns,
+    errors,
+    log: (...a: unknown[]) => logs.push(a.join(' ')),
+    warn: (...a: unknown[]) => warns.push(a.join(' ')),
+    error: (...a: unknown[]) => errors.push(a.join(' ')),
+  };
+}
 
-  const scanner = new VaultSwapScanner(node, notifier, 0);
-  await scanner.start();
+const FAST_RETRY = { retries: 5, baseDelayMs: 0, maxDelayMs: 0 };
 
-  // expect(notifier.notifications).toHaveLength(...);
+const VAULT = '0xVaultSwap';
+
+function requested(swapId: string, over: Record<string, string> = {}): RawLog {
+  return {
+    address: VAULT,
+    event: 'SwapRequested',
+    args: { swapId, user: '0xUser', tokenIn: 'LTC', tokenOut: 'BTC', amountIn: '100', txHash: `0xreq_${swapId}`, ...over },
+  };
+}
+
+function locked(swapId: string, over: Record<string, string> = {}): RawLog {
+  return {
+    address: VAULT,
+    event: 'FundsLocked',
+    args: { swapId, vault: '0xVault', amountIn: '100', txHash: `0xlock_${swapId}`, ...over },
+  };
+}
+
+function settled(swapId: string, status: 'filled' | 'expired' = 'filled', over: Record<string, string> = {}): RawLog {
+  return {
+    address: VAULT,
+    event: 'SwapSettled',
+    args: { swapId, amountOut: '99', status, txHash: `0xsettle_${swapId}`, ...over },
+  };
+}
+
+function blk(number: number, logs: RawLog[], hash = `0xh${number}`, parentHash = `0xh${number - 1}`): Block {
+  return { number, hash, parentHash, logs };
+}
+
+class SwitchableNode implements IBlockchainNode {
+  private blocks: Map<number, Block>;
+  constructor(blocks: Block[], private latest: number) {
+    this.blocks = new Map(blocks.map((b) => [b.number, b]));
+  }
+  setChain(blocks: Block[], latest: number): void {
+    this.blocks = new Map(blocks.map((b) => [b.number, b]));
+    this.latest = latest;
+  }
+  setLatest(latest: number): void {
+    this.latest = latest;
+  }
+  async getLatestBlockNumber(): Promise<number> {
+    return this.latest;
+  }
+  async getBlock(n: number): Promise<Block> {
+    const b = this.blocks.get(n);
+    if (!b) throw new Error(`Block ${n} not found`);
+    return b;
+  }
+}
+
+class FlakyNode implements IBlockchainNode {
+  constructor(private inner: IBlockchainNode, private failures: number) {}
+  async getLatestBlockNumber(): Promise<number> {
+    return this.inner.getLatestBlockNumber();
+  }
+  async getBlock(n: number): Promise<Block> {
+    if (this.failures > 0) {
+      this.failures--;
+      throw new Error('transient RPC error');
+    }
+    return this.inner.getBlock(n);
+  }
+}
+
+// ── Happy path & correlation ──────────────────────────────────────────────────
+
+describe('happy path & correlation', () => {
+  test('emits one filled notification for a swap completing across three blocks', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0]).toMatchObject({ swapId: 'swap-1', outcome: 'filled' });
+    expect(notifier.notifications[0].requested.blockNumber).toBe(1);
+    expect(notifier.notifications[0].fundsLocked.blockNumber).toBe(2);
+    expect(notifier.notifications[0].settled.blockNumber).toBe(3);
+  });
+
+  test('propagates the "expired" outcome', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'expired')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('expired');
+  });
+
+  test('correlates by swapId across interleaved swaps in shared blocks', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('A'), requested('B')]),
+      blk(2, [locked('B'), locked('A')]),
+      blk(3, [settled('A', 'filled'), settled('B', 'expired')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    const byId = Object.fromEntries(notifier.notifications.map((n) => [n.swapId, n.outcome]));
+    expect(notifier.notifications).toHaveLength(2);
+    expect(byId).toEqual({ A: 'filled', B: 'expired' });
+  });
+
+  test('correlates events separated by long gaps and empty blocks', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, []),
+      blk(3, []),
+      blk(4, [locked('swap-1')]),
+      blk(5, []),
+      blk(6, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].swapId).toBe('swap-1');
+  });
+
+  test('does not emit while a swap is still in flight (no settle yet)', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([blk(1, [requested('swap-1')]), blk(2, [locked('swap-1')])]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(0);
+  });
+});
+
+// ── Idempotency & restart safety ────────────────────────────────────────────
+
+describe('idempotency & restart safety', () => {
+  test('re-running start() on the same chain does not re-emit', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+    const scanner = new VaultSwapScanner(node, notifier, 0);
+
+    await scanner.start();
+    await scanner.start();
+
+    expect(notifier.notifications).toHaveLength(1);
+  });
+
+  test('a restarted scanner sharing the store does not emit duplicates', async () => {
+    const store = new InMemorySwapStateStore();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    const first = new CapturingNotifier();
+    await new VaultSwapScanner(node, first, 0, { store }).start();
+    expect(first.notifications).toHaveLength(1);
+
+    const second = new CapturingNotifier();
+    await new VaultSwapScanner(node, second, 0, { store }).start();
+    expect(second.notifications).toHaveLength(0);
+  });
+
+  test('restart-safety for an in-flight swap relies on the shared store, not the start block', async () => {
+    const store = new InMemorySwapStateStore();
+    const node = new SwitchableNode([blk(1, [requested('swap-1')]), blk(2, [locked('swap-1')])], 2);
+
+    const first = new CapturingNotifier();
+    await new VaultSwapScanner(node, first, 0, { store }).start();
+    expect(first.notifications).toHaveLength(0);
+
+    node.setChain(
+      [blk(1, [requested('swap-1')]), blk(2, [locked('swap-1')]), blk(3, [settled('swap-1', 'filled')])],
+      3,
+    );
+
+    const second = new CapturingNotifier();
+    await new VaultSwapScanner(node, second, 0, { store }).start();
+    expect(second.notifications).toHaveLength(1);
+    expect(second.notifications[0].swapId).toBe('swap-1');
+  });
+});
+
+// ── Finality / confirmations ────────────────────────────────────────────────
+
+describe('finality / confirmations', () => {
+  test('does not emit for a settle that is not yet buried by `confirmations`', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0, { confirmations: 2 }).start();
+
+    expect(notifier.notifications).toHaveLength(0);
+  });
+
+  test('emits once enough confirmations arrive on a later pass', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SwitchableNode(
+      [blk(1, [requested('swap-1')]), blk(2, [locked('swap-1')]), blk(3, [settled('swap-1', 'filled')])],
+      3,
+    );
+    const scanner = new VaultSwapScanner(node, notifier, 0, { confirmations: 1 });
+
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(0);
+
+    node.setLatest(4);
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].swapId).toBe('swap-1');
+  });
+});
+
+// ── Node reliability ─────────────────────────────────────────────────────────
+
+describe('node reliability', () => {
+  test('rides out transient node failures via retry', async () => {
+    const notifier = new CapturingNotifier();
+    const inner = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+    const node = new FlakyNode(inner, 2);
+
+    await new VaultSwapScanner(node, notifier, 0, { retry: FAST_RETRY }).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+  });
+
+  test('gives up and surfaces the error when the node never recovers', async () => {
+    const notifier = new CapturingNotifier();
+    const inner = new SimulatedNode([blk(1, [requested('swap-1')])]);
+    const node = new FlakyNode(inner, 99);
+
+    await expect(
+      new VaultSwapScanner(node, notifier, 0, { retry: { retries: 2, baseDelayMs: 0, maxDelayMs: 0 } }).start(),
+    ).rejects.toThrow();
+  });
+
+  test('does not redeliver after a notifier failure (at-most-once)', async () => {
+    const store = new InMemorySwapStateStore();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await expect(new VaultSwapScanner(node, new ThrowingNotifier(), 0, { store }).start()).rejects.toThrow();
+
+    const recovered = new CapturingNotifier();
+    await new VaultSwapScanner(node, recovered, 0, { store }).start();
+    expect(recovered.notifications).toHaveLength(0);
+  });
+});
+
+// ── Reorg handling ───────────────────────────────────────────────────────────
+
+describe('reorg handling', () => {
+  test('detects a reorg, rolls back unfinalised state, and recovers on the canonical chain', async () => {
+    const notifier = new CapturingNotifier();
+    const logger = makeLogger();
+
+    const node = new SwitchableNode(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xA2', '0xA1'),
+        blk(3, [], '0xA3', '0xA2'),
+      ],
+      3,
+    );
+    const scanner = new VaultSwapScanner(node, notifier, 0, { logger });
+
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(0);
+
+    node.setChain(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xB2', '0xA1'),
+        blk(3, [settled('swap-1', 'filled')], '0xB3', '0xB2'),
+        blk(4, [], '0xB4', '0xB3'),
+      ],
+      4,
+    );
+
+    await scanner.start();
+
+    expect(logger.warns.some((w) => w.includes('reorg detected'))).toBe(true);
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].swapId).toBe('swap-1');
+  });
+
+  test('a reorg that drops a competing settle yields the canonical outcome only', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SwitchableNode(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xA2', '0xA1'),
+        blk(3, [settled('swap-1', 'expired')], '0xA3', '0xA2'),
+      ],
+      3,
+    );
+    const scanner = new VaultSwapScanner(node, notifier, 0, { confirmations: 1 });
+
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(0);
+
+    node.setChain(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xB2', '0xA1'),
+        blk(3, [settled('swap-1', 'filled')], '0xB3', '0xB2'),
+        blk(4, [], '0xB4', '0xB3'),
+      ],
+      4,
+    );
+
+    await scanner.start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('filled');
+  });
+
+  test('flags a reorg that invalidates an already-emitted notification', async () => {
+    const notifier = new CapturingNotifier();
+    const logger = makeLogger();
+
+    const node = new SwitchableNode(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xA2', '0xA1'),
+        blk(3, [settled('swap-1', 'filled')], '0xA3', '0xA2'),
+      ],
+      3,
+    );
+    const scanner = new VaultSwapScanner(node, notifier, 0, { logger });
+
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(1);
+
+    node.setChain(
+      [
+        blk(1, [requested('swap-1')], '0xA1', '0xA0'),
+        blk(2, [locked('swap-1')], '0xA2', '0xA1'),
+        blk(3, [settled('swap-1', 'filled')], '0xB3', '0xA2'),
+        blk(4, [], '0xB4', '0xB3'),
+      ],
+      4,
+    );
+
+    await scanner.start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(logger.errors.some((e) => e.includes('swap-1') && e.includes('already-emitted'))).toBe(true);
+  });
+});
+
+// ── Block & event parsing ────────────────────────────────────────────────────
+
+describe('block & event parsing', () => {
+  test('ignores logs from other contracts and unknown event types', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([
+      blk(1, [
+        { address: '0xSomethingElse', event: 'SwapRequested', args: { swapId: 'swap-1' } },
+        { address: VAULT, event: 'UnknownEvent', args: { swapId: 'swap-1' } },
+        requested('swap-1'),
+      ]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].swapId).toBe('swap-1');
+  });
+
+  test('ignores duplicate steps for the same swap (keeps the first)', async () => {
+    const notifier = new CapturingNotifier();
+    const logger = makeLogger();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1', { amountIn: '100' }), requested('swap-1', { amountIn: '999' })]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 0, { logger }).start();
+
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].requested.amountIn).toBe('100');
+    expect(logger.warns.some((w) => w.includes('duplicate SwapRequested'))).toBe(true);
+  });
+
+  test('handles empty blocks and a chain with no VaultSwap activity', async () => {
+    const notifier = new CapturingNotifier();
+    const node = new SimulatedNode([blk(1, []), blk(2, []), blk(3, [])]);
+
+    await new VaultSwapScanner(node, notifier, 0).start();
+
+    expect(notifier.notifications).toHaveLength(0);
+  });
+});
+
+// ── Orphans & partial swaps ──────────────────────────────────────────────────
+
+describe('orphans & partial swaps', () => {
+  test('does not emit for a settle whose earlier steps were never seen', async () => {
+    const notifier = new CapturingNotifier();
+    const logger = makeLogger();
+    const node = new SimulatedNode([blk(1, [settled('swap-1', 'filled')])]);
+
+    await new VaultSwapScanner(node, notifier, 0, { logger }).start();
+
+    expect(notifier.notifications).toHaveLength(0);
+    expect(logger.warns.some((w) => w.includes('cannot correlate'))).toBe(true);
+  });
+
+  test('a scanner starting mid-operation cannot correlate an earlier swap', async () => {
+    const notifier = new CapturingNotifier();
+    const logger = makeLogger();
+    const node = new SimulatedNode([
+      blk(1, [requested('swap-1')]),
+      blk(2, [locked('swap-1')]),
+      blk(3, [settled('swap-1', 'filled')]),
+    ]);
+
+    await new VaultSwapScanner(node, notifier, 2, { logger }).start();
+
+    expect(notifier.notifications).toHaveLength(0);
+    expect(logger.warns.some((w) => w.includes('cannot correlate'))).toBe(true);
+  });
 });

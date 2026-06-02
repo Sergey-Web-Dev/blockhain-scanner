@@ -77,11 +77,14 @@ never locked, so that variant has no `fundsLocked` field at all.
 
 **Mutual exclusivity is enforced in the scanner, not the type.** The protocol
 can't stop a malicious/buggy chain emitting, say, both `SwapCancelled` and
-`SwapSettled` for one id. The scanner resolves this deterministically: the first
-terminal event to be processed wins (and, defensively, settlement outranks the
-others if they land in the same block), after which the swap is marked notified
-and all further events for that id are ignored. This keeps "exactly one
-notification per swap" true even on a misbehaving chain.
+`SwapSettled` for one id. The scanner resolves this deterministically. Across
+blocks, the first terminal event to be processed wins. Within a *single* block
+the scanner first sorts the block's events by `APPLY_RANK` so that `SwapSettled`
+is applied ahead of a competing `SwapCancelled` / `FundsLockFailed` — i.e.
+**settlement genuinely outranks same-block terminals** (not merely as a side
+effect of log order). Once a terminal is correlated the swap is reserved and all
+further events for that id are ignored, keeping "exactly one notification per
+swap" true even on a misbehaving chain.
 
 **Settlement still requires a prior lock.** A `SwapSettled` with no observed
 `FundsLocked` is treated as an anomaly (logged, not emitted) rather than
@@ -96,9 +99,13 @@ The hardening reuses the existing machinery rather than special-casing:
   within `safeTip` (buried by `confirmations`), and reorg rollback now reverts
   `lockFailed` / `cancelled` alongside the other steps. A reorg that swaps a
   cancellation for a settlement therefore produces the canonical outcome (tested).
-- **Idempotency / restart:** the same `markNotified` ledger guarantees a
-  `lock_failed` or `cancelled` notification is emitted at most once across
-  restarts and parallel instances.
+- **Idempotency / restart:** an atomic `markNotifiedIfAbsent` reservation (a
+  compare-and-set on the notified ledger) guarantees a single emission per swap
+  even when two instances reach the terminal concurrently. Delivery is then
+  **at-least-once**: the notification is written to a persistent outbox *before*
+  the notifier is called, so a notifier outage is retried on a later pass rather
+  than silently dropped. Consumers must therefore be idempotent (dedupe on
+  `swapId` + `outcome`).
 - **Orphans:** a terminal event whose request was never seen is logged and
   skipped (it began before the scan window); in production these are reaped by a
   TTL sweep over pending state.
@@ -125,3 +132,40 @@ The hardening reuses the existing machinery rather than special-casing:
   adds a new event (`CollateralSlashed` / `CollateralReleased`) plus a
   notification field so downstream systems can reconcile the bond — i.e. more
   protocol surface for the scanner to correlate and for the type system to model.
+
+## Here are a few of my suggestions for improvement:
+
+A review flagged a set of durability gaps. The changes below close them and apply
+equally to the swap and loan scanners.
+
+- **Safe finality default.** `confirmations` previously defaulted to `0`, so
+  notifications could fire at the unstable tip. It now defaults to
+  `DEFAULT_CONFIRMATIONS = 12`; callers that genuinely want tip behaviour (tests,
+  the finite-fixture demo) opt into `0` explicitly.
+- **Restart-durable reorg detection.** Block hashes *and* the events applied from
+  each block are journalled in the store (`recordBlock` / `getApplied`), bounded
+  by `reorgWindow`. A reorg that straddles a restart is detected and rolled back
+  by a brand-new instance, because the parent-hash chain no longer lives only in
+  process memory.
+- **Reorg parity for loans.** The loan scanner gained the same parent-hash check
+  and rollback as the swap scanner. This matters most for `defaulted`, which is
+  emitted purely from block height and is therefore the most reorg-sensitive
+  outcome.
+- **Parallel-safe single emission.** Emission goes through an atomic
+  `markNotifiedIfAbsent` reservation, replacing the previous non-atomic
+  check-then-set. In production this maps to a unique-constraint `INSERT` /
+  `SETNX`.
+- **At-least-once delivery via an outbox.** The notification is persisted to an
+  outbox before delivery; failures stay queued and are retried on the next pass
+  (and after a restart). This replaces the old "mark-then-notify" path that
+  dropped notifications on a notifier outage.
+- **Continuous polling loop.** `start()` remains a single, testable catch-up pass;
+  `poll(intervalMs)` / `stop()` provide the long-running live-monitor loop.
+
+### Still out of scope
+
+- **Unbounded pending state.** A swap/loan that never reaches a terminal still
+  leaks pending state; a TTL sweep (or the collateral mechanism above) would bound
+  it.
+- **`checkDefaults` is O(pending) per block.** Fine at current scale; at 400ms
+  blocks it would want a due-block index instead of a full scan.

@@ -1,7 +1,17 @@
-import { LoanScanner } from '../src/loanScanner';
+import { LoanScanner, LoanScannerOptions } from '../src/loanScanner';
 import { InMemoryLoanStateStore } from '../src/loanStateStore';
 import { ILoanNotifier, LoanNotification } from '../src/loanTypes';
 import { Block, IBlockchainNode, RawLog } from '../src/types';
+
+// Production defaults confirmations to a safe non-zero value
+function makeLoanScanner(
+  node: IBlockchainNode,
+  notifier: ILoanNotifier,
+  startBlock = 0,
+  options: LoanScannerOptions = {},
+): LoanScanner {
+  return new LoanScanner(node, notifier, startBlock, { confirmations: 0, ...options });
+}
 
 // ── Test helpers ──────────────────────────────────────────────────────────────
 
@@ -14,11 +24,13 @@ class CapturingLoanNotifier implements ILoanNotifier {
 
 function makeLogger() {
   const warns: string[] = [];
+  const errors: string[] = [];
   return {
     warns,
+    errors,
     log: () => {},
     warn: (...a: unknown[]) => warns.push(a.join(' ')),
-    error: () => {},
+    error: (...a: unknown[]) => errors.push(a.join(' ')),
   };
 }
 
@@ -44,7 +56,6 @@ function blk(number: number, logs: RawLog[]): Block {
   return { number, hash: `0xh${number}`, parentHash: `0xh${number - 1}`, logs };
 }
 
-// Node whose tip can grow, so we can test a deadline being reached over time.
 class GrowingNode implements IBlockchainNode {
   private blocks: Map<number, Block>;
   constructor(blocks: Block[], private latest: number) {
@@ -70,7 +81,7 @@ describe('loan repayment', () => {
     const notifier = new CapturingLoanNotifier();
     const node = new GrowingNode([blk(1, [loanRequested('loan-1', 5)]), blk(2, [loanRepaid('loan-1')])], 2);
 
-    await new LoanScanner(node, notifier, 0).start();
+    await makeLoanScanner(node, notifier, 0).start();
 
     expect(notifier.notifications).toHaveLength(1);
     const n = notifier.notifications[0];
@@ -92,7 +103,7 @@ describe('loan repayment', () => {
       3,
     );
 
-    await new LoanScanner(node, notifier, 0).start();
+    await makeLoanScanner(node, notifier, 0).start();
 
     const byId = Object.fromEntries(notifier.notifications.map((n) => [n.loanId, n.outcome]));
     expect(byId).toEqual({ A: 'repaid', B: 'defaulted' });
@@ -106,7 +117,7 @@ describe('loan default', () => {
     const notifier = new CapturingLoanNotifier();
     const node = new GrowingNode([blk(1, [loanRequested('loan-1', 3)]), blk(2, []), blk(3, [])], 3);
 
-    await new LoanScanner(node, notifier, 0).start();
+    await makeLoanScanner(node, notifier, 0).start();
 
     expect(notifier.notifications).toHaveLength(1);
     expect(notifier.notifications[0]).toMatchObject({ loanId: 'loan-1', outcome: 'defaulted' });
@@ -116,14 +127,14 @@ describe('loan default', () => {
     const notifier = new CapturingLoanNotifier();
     const node = new GrowingNode(
       [blk(1, [loanRequested('loan-1', 4)]), blk(2, []), blk(3, []), blk(4, [])],
-      2, // tip only at block 2 so far
+      2,
     );
-    const scanner = new LoanScanner(node, notifier, 0);
+    const scanner = makeLoanScanner(node, notifier, 0);
 
     await scanner.start();
-    expect(notifier.notifications).toHaveLength(0); // deadline not reached yet
+    expect(notifier.notifications).toHaveLength(0);
 
-    node.setLatest(4); // chain advances past the deadline
+    node.setLatest(4);
     await scanner.start();
     expect(notifier.notifications).toHaveLength(1);
     expect(notifier.notifications[0].outcome).toBe('defaulted');
@@ -131,13 +142,12 @@ describe('loan default', () => {
 
   test('a repayment in the dueBlock itself is too late — defaults', async () => {
     const notifier = new CapturingLoanNotifier();
-    // due at block 3; repayment also lands in block 3 -> not "before" -> default.
     const node = new GrowingNode(
       [blk(1, [loanRequested('loan-1', 3)]), blk(2, []), blk(3, [loanRepaid('loan-1')])],
       3,
     );
 
-    await new LoanScanner(node, notifier, 0).start();
+    await makeLoanScanner(node, notifier, 0).start();
 
     expect(notifier.notifications).toHaveLength(1);
     expect(notifier.notifications[0].outcome).toBe('defaulted');
@@ -150,7 +160,7 @@ describe('loan default', () => {
       4,
     );
 
-    await new LoanScanner(node, notifier, 0).start();
+    await makeLoanScanner(node, notifier, 0).start();
 
     expect(notifier.notifications).toHaveLength(1);
     expect(notifier.notifications[0].outcome).toBe('defaulted');
@@ -162,10 +172,9 @@ describe('loan default', () => {
 describe('loan scanner guarantees', () => {
   test('does not emit before the deadline block is finalised by confirmations', async () => {
     const notifier = new CapturingLoanNotifier();
-    // due at 3, tip at 3, but 1 confirmation required -> safeTip 2 < 3.
     const node = new GrowingNode([blk(1, [loanRequested('loan-1', 3)]), blk(2, []), blk(3, [])], 3);
 
-    await new LoanScanner(node, notifier, 0, { confirmations: 1 }).start();
+    await makeLoanScanner(node, notifier, 0, { confirmations: 1 }).start();
 
     expect(notifier.notifications).toHaveLength(0);
   });
@@ -175,11 +184,11 @@ describe('loan scanner guarantees', () => {
     const node = new GrowingNode([blk(1, [loanRequested('loan-1', 5)]), blk(2, [loanRepaid('loan-1')])], 2);
 
     const first = new CapturingLoanNotifier();
-    await new LoanScanner(node, first, 0, { store }).start();
+    await makeLoanScanner(node, first, 0, { store }).start();
     expect(first.notifications).toHaveLength(1);
 
     const second = new CapturingLoanNotifier();
-    await new LoanScanner(node, second, 0, { store }).start();
+    await makeLoanScanner(node, second, 0, { store }).start();
     expect(second.notifications).toHaveLength(0);
   });
 
@@ -188,9 +197,122 @@ describe('loan scanner guarantees', () => {
     const logger = makeLogger();
     const node = new GrowingNode([blk(1, [loanRepaid('loan-1')])], 1);
 
-    await new LoanScanner(node, notifier, 0, { logger }).start();
+    await makeLoanScanner(node, notifier, 0, { logger }).start();
 
     expect(notifier.notifications).toHaveLength(0);
     expect(logger.warns.some((w) => w.includes('cannot correlate'))).toBe(true);
+  });
+});
+
+// ── Reorg handling ───────────────────────────────────────────────
+
+function hblk(number: number, logs: RawLog[], hash: string, parentHash: string): Block {
+  return { number, hash, parentHash, logs };
+}
+
+class LoanSwitchableNode implements IBlockchainNode {
+  private blocks: Map<number, Block>;
+  constructor(blocks: Block[], private latest: number) {
+    this.blocks = new Map(blocks.map((b) => [b.number, b]));
+  }
+  setChain(blocks: Block[], latest: number): void {
+    this.blocks = new Map(blocks.map((b) => [b.number, b]));
+    this.latest = latest;
+  }
+  async getLatestBlockNumber(): Promise<number> {
+    return this.latest;
+  }
+  async getBlock(n: number): Promise<Block> {
+    const b = this.blocks.get(n);
+    if (!b) throw new Error(`Block ${n} not found`);
+    return b;
+  }
+}
+
+class ThrowingLoanNotifier implements ILoanNotifier {
+  async notify(): Promise<void> {
+    throw new Error('delivery failed');
+  }
+}
+
+describe('loan reorg handling', () => {
+  test('detects a reorg, rolls back, and recovers the canonical repayment', async () => {
+    const notifier = new CapturingLoanNotifier();
+    const logger = makeLogger();
+
+    const node = new LoanSwitchableNode(
+      [
+        hblk(1, [loanRequested('loan-1', 5)], '0xA1', '0xA0'),
+        hblk(2, [], '0xA2', '0xA1'),
+        hblk(3, [], '0xA3', '0xA2'),
+      ],
+      3,
+    );
+    const scanner = makeLoanScanner(node, notifier, 0, { logger });
+
+    await scanner.start();
+    expect(notifier.notifications).toHaveLength(0);
+
+    // Suggestion: Canonical chain forks at block 2 and now carries the repayment.
+    node.setChain(
+      [
+        hblk(1, [loanRequested('loan-1', 5)], '0xA1', '0xA0'),
+        hblk(2, [loanRepaid('loan-1')], '0xB2', '0xA1'),
+        hblk(3, [], '0xB3', '0xB2'),
+        hblk(4, [], '0xB4', '0xB3'),
+      ],
+      4,
+    );
+
+    await scanner.start();
+
+    expect(logger.warns.some((w) => w.includes('reorg detected'))).toBe(true);
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('repaid');
+  });
+
+  test('a fresh instance sharing the store detects a reorg across the restart boundary', async () => {
+    const store = new InMemoryLoanStateStore();
+    const logger = makeLogger();
+
+    const node = new LoanSwitchableNode(
+      [hblk(1, [loanRequested('loan-1', 5)], '0xA1', '0xA0'), hblk(2, [], '0xA2', '0xA1')],
+      2,
+    );
+    await makeLoanScanner(node, new CapturingLoanNotifier(), 0, { store }).start();
+
+    node.setChain(
+      [
+        hblk(1, [loanRequested('loan-1', 5)], '0xA1', '0xA0'),
+        hblk(2, [loanRepaid('loan-1')], '0xB2', '0xA1'),
+        hblk(3, [], '0xB3', '0xB2'),
+      ],
+      3,
+    );
+
+    const notifier = new CapturingLoanNotifier();
+    await makeLoanScanner(node, notifier, 0, { store, logger }).start();
+
+    expect(logger.warns.some((w) => w.includes('reorg detected'))).toBe(true);
+    expect(notifier.notifications).toHaveLength(1);
+    expect(notifier.notifications[0].outcome).toBe('repaid');
+  });
+});
+
+// ── At-least-once delivery ──────────────────────────────────────────
+
+describe('loan delivery durability', () => {
+  test('redelivers a defaulted notification from the outbox after a notifier outage', async () => {
+    const store = new InMemoryLoanStateStore();
+    const logger = makeLogger();
+    const node = new GrowingNode([blk(1, [loanRequested('loan-1', 3)]), blk(2, []), blk(3, [])], 3);
+
+    await makeLoanScanner(node, new ThrowingLoanNotifier(), 0, { store, logger }).start();
+    expect(logger.errors.some((e) => e.includes('loan-1') && e.includes('retry'))).toBe(true);
+
+    const recovered = new CapturingLoanNotifier();
+    await makeLoanScanner(node, recovered, 0, { store }).start();
+    expect(recovered.notifications).toHaveLength(1);
+    expect(recovered.notifications[0].outcome).toBe('defaulted');
   });
 });

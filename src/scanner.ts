@@ -5,6 +5,21 @@ import { DEFAULT_RETRY_OPTIONS, RetryOptions, withRetry } from './retry';
 // Contract address the scanner listens to.
 const VAULT_SWAP_CONTRACT = '0xVaultSwap';
 
+// finality: never emit at the unstable tip
+export const DEFAULT_CONFIRMATIONS = 12;
+
+// live monitor: catch-up cadence between passes
+export const DEFAULT_POLL_INTERVAL_MS = 1000;
+
+// same-block: settlement outranks other terminals
+const APPLY_RANK: Record<SwapEvent['type'], number> = {
+  SwapRequested: 0,
+  FundsLocked: 1,
+  SwapSettled: 2,
+  FundsLockFailed: 3,
+  SwapCancelled: 3,
+};
+
 export interface ScannerOptions {
   confirmations?: number;
 
@@ -13,6 +28,8 @@ export interface ScannerOptions {
   retry?: RetryOptions;
 
   reorgWindow?: number;
+
+  pollIntervalMs?: number;
 
   logger?: Pick<Console, 'log' | 'warn' | 'error'>;
 }
@@ -86,31 +103,53 @@ export class VaultSwapScanner {
   private readonly retry: RetryOptions;
   private readonly confirmations: number;
   private readonly reorgWindow: number;
+  private readonly pollIntervalMs: number;
   private readonly logger: Pick<Console, 'log' | 'warn' | 'error'>;
 
   private readonly startBlock: number;
   private lastProcessedBlock: number;
-
-  private recentHashes = new Map<number, string>();
-  private appliedByBlock = new Map<number, SwapEvent[]>();
+  private running = false;
 
   constructor(node: IBlockchainNode, notifier: INotifier, startBlock = 0, options: ScannerOptions = {}) {
     this.node = node;
     this.notifier = notifier;
     this.store = options.store ?? new InMemorySwapStateStore();
     this.retry = options.retry ?? DEFAULT_RETRY_OPTIONS;
-    this.confirmations = Math.max(0, options.confirmations ?? 0);
+    this.confirmations = Math.max(0, options.confirmations ?? DEFAULT_CONFIRMATIONS);
     this.reorgWindow = Math.max(1, options.reorgWindow ?? 64);
+    this.pollIntervalMs = Math.max(0, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
     this.logger = options.logger ?? console;
     this.startBlock = startBlock;
     this.lastProcessedBlock = startBlock;
   }
 
   async start(): Promise<void> {
+    await this.runOnce();
+  }
+
+  // live monitor: repeated catch-up passes until stop()
+  async poll(intervalMs = this.pollIntervalMs): Promise<void> {
+    this.running = true;
+    while (this.running) {
+      await this.runOnce();
+      if (!this.running) break;
+      // macrotask yield: lets timers/IO progress even at a 0ms interval
+      await new Promise<void>((resolve) => setTimeout(resolve, intervalMs));
+    }
+  }
+
+  stop(): void {
+    this.running = false;
+  }
+
+  private async runOnce(): Promise<void> {
     const checkpoint = await this.store.getCheckpoint();
     if (checkpoint !== undefined) {
       this.lastProcessedBlock = Math.max(this.lastProcessedBlock, checkpoint);
     }
+
+    // at-least-once: drain anything a prior crash left undelivered
+    await this.flushOutbox();
 
     const latest = await withRetry(() => this.node.getLatestBlockNumber(), this.retry);
     const safeTip = latest - this.confirmations;
@@ -124,7 +163,7 @@ export class VaultSwapScanner {
     while (blockNumber <= safeTip) {
       const block = await withRetry(() => this.node.getBlock(blockNumber), this.retry);
 
-      const forkPoint = this.detectReorg(blockNumber, block.parentHash);
+      const forkPoint = await this.detectReorg(blockNumber, block.parentHash);
       if (forkPoint !== null) {
         await this.rollbackTo(forkPoint);
         blockNumber = forkPoint + 1;
@@ -140,14 +179,15 @@ export class VaultSwapScanner {
 
   // ── Reorg handling ────────────────────────────────────────────────────────
 
-  private detectReorg(blockNumber: number, parentHash: string): number | null {
-    const expectedParent = this.recentHashes.get(blockNumber - 1);
+  // restart-safe: parent hashes live in the store
+  private async detectReorg(blockNumber: number, parentHash: string): Promise<number | null> {
+    const expectedParent = await this.store.getBlockHash(blockNumber - 1);
     if (expectedParent === undefined || expectedParent === parentHash) {
       return null;
     }
 
     let fork = blockNumber - 2;
-    while (fork > this.lastProcessedBlock - this.reorgWindow && this.recentHashes.has(fork)) {
+    while (fork > this.lastProcessedBlock - this.reorgWindow && (await this.store.getBlockHash(fork)) !== undefined) {
       fork--;
     }
     return Math.max(fork, this.startBlock);
@@ -157,12 +197,11 @@ export class VaultSwapScanner {
     this.logger.warn(`Scanner: reorg detected, rolling back to block ${forkPoint}`);
 
     for (let b = this.lastProcessedBlock; b > forkPoint; b--) {
-      const applied = this.appliedByBlock.get(b) ?? [];
+      const applied = await this.store.getApplied(b);
       for (let i = applied.length - 1; i >= 0; i--) {
         await this.undoEvent(applied[i]);
       }
-      this.appliedByBlock.delete(b);
-      this.recentHashes.delete(b);
+      await this.store.deleteBlock(b);
     }
 
     this.lastProcessedBlock = forkPoint;
@@ -196,17 +235,22 @@ export class VaultSwapScanner {
   // ── Block / event processing ────────────────────────────────────────────────
 
   private async processBlock(blockNumber: number, hash: string, logs: RawLog[]): Promise<void> {
-    this.recentHashes.set(blockNumber, hash);
-    this.pruneWindow();
+    const parsed = logs
+      .map((log) => parseLog(log, blockNumber))
+      .filter((event): event is SwapEvent => event !== null);
+
+    // tie-break: settlement outranks same-block terminals
+    parsed.sort((a, b) => APPLY_RANK[a.type] - APPLY_RANK[b.type]);
 
     const applied: SwapEvent[] = [];
-    for (const log of logs) {
-      const event = parseLog(log, blockNumber);
-      if (!event) continue;
+    for (const event of parsed) {
       await this.applyEvent(event);
       applied.push(event);
     }
-    this.appliedByBlock.set(blockNumber, applied);
+
+    // restart-safe reorg journal + bounded window
+    await this.store.recordBlock(blockNumber, hash, applied);
+    await this.store.pruneBlocksBelow(blockNumber - this.reorgWindow);
   }
 
   private async applyEvent(event: SwapEvent): Promise<void> {
@@ -277,17 +321,28 @@ export class VaultSwapScanner {
 
     const notification = this.buildNotification(swapId, state);
 
-    if (await this.store.hasNotified(swapId)) return;
-    await this.store.markNotified(swapId);
+    // parallel-safe: atomic reserve closes the check-then-set race
+    const reserved = await this.store.markNotifiedIfAbsent(swapId);
+    if (!reserved) return;
 
-    try {
-      await this.notifier.notify(notification);
-    } catch (error) {
-      this.logger.error(`Scanner: failed to deliver notification for swap ${swapId}: ${String(error)}`);
-      throw error;
-    }
-
+    // at-least-once: durably enqueue before attempting delivery
+    await this.store.enqueueOutbox(swapId, notification);
     await this.store.deletePending(swapId);
+    await this.flushOutbox();
+  }
+
+  // at-least-once: deliver from the outbox, retry failures next pass
+  private async flushOutbox(): Promise<void> {
+    for (const { swapId, notification } of await this.store.listOutbox()) {
+      try {
+        await this.notifier.notify(notification);
+        await this.store.markDelivered(swapId);
+      } catch (error) {
+        this.logger.error(
+          `Scanner: delivery failed for swap ${swapId}, will retry next pass: ${String(error)}`,
+        );
+      }
+    }
   }
 
   private buildNotification(swapId: string, state: SwapState): SwapNotification {
@@ -312,15 +367,5 @@ export class VaultSwapScanner {
       fundsLocked: state.fundsLocked,
       cancelled: state.cancelled!,
     };
-  }
-
-  private pruneWindow(): void {
-    const floor = this.lastProcessedBlock - this.reorgWindow;
-    for (const blockNumber of this.recentHashes.keys()) {
-      if (blockNumber < floor) {
-        this.recentHashes.delete(blockNumber);
-        this.appliedByBlock.delete(blockNumber);
-      }
-    }
   }
 }

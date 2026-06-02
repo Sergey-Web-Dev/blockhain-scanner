@@ -11,7 +11,7 @@ export const DEFAULT_RETRY_OPTIONS: RetryOptions = {
   maxDelayMs: 2000,
 };
 
-const sleep = (ms: number): Promise<void> =>
+export const sleep = (ms: number): Promise<void> =>
   ms <= 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function withRetry<T>(fn: () => Promise<T>, options: RetryOptions): Promise<T> {

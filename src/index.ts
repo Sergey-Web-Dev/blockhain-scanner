@@ -40,13 +40,14 @@ class ConsoleLoanNotifier implements ILoanNotifier {
 }
 
 async function main() {
+  // Suggestion: finite fixtures, so disable finality buffering to see emissions
   const swapNode = new SimulatedNode(HAPPY_PATH_CHAIN);
-  const swapScanner = new VaultSwapScanner(swapNode, new ConsoleNotifier(), 999);
+  const swapScanner = new VaultSwapScanner(swapNode, new ConsoleNotifier(), 999, { confirmations: 0 });
   await swapScanner.start();
   console.log('\nSwap scanner finished.');
 
   const loanNode = new SimulatedNode(LOAN_CHAIN);
-  const loanScanner = new LoanScanner(loanNode, new ConsoleLoanNotifier(), 1999);
+  const loanScanner = new LoanScanner(loanNode, new ConsoleLoanNotifier(), 1999, { confirmations: 0 });
   await loanScanner.start();
   console.log('\nLoan scanner finished.');
 }
